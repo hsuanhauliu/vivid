@@ -47,7 +47,9 @@ const EXTRA_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
 // still entirely usable, and this is the same tradeoff most other apps that
 // bundle a static ffmpeg make.
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos";
-const FFMPEG_URL: &str = "https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip";
+// evermeet retired the fixed `getrelease/ffmpeg/zip` redirect (it now returns
+// 410 Gone), so ask its metadata endpoint for the current release's zip URL.
+const FFMPEG_INFO_URL: &str = "https://evermeet.cx/ffmpeg/info/ffmpeg/release";
 
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -127,12 +129,24 @@ pub fn tool_status() -> Vec<ToolStatus> {
 
 // ── Download on demand ────────────────────────────────────────────────────────
 
+/// Where to fetch `name` from. For ffmpeg this is the release *metadata*
+/// endpoint, not the archive; `download_tool` resolves it to the zip URL.
 fn download_url(name: &str) -> Result<&'static str, String> {
     match name {
         "yt-dlp" => Ok(YTDLP_URL),
-        "ffmpeg" => Ok(FFMPEG_URL),
+        "ffmpeg" => Ok(FFMPEG_INFO_URL),
         _ => Err(format!("No download available for {name} on this platform")),
     }
+}
+
+/// Pull `download.zip.url` out of evermeet's release metadata JSON.
+fn parse_ffmpeg_zip_url(body: &str) -> Result<String, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Bad ffmpeg release info: {e}"))?;
+    v["download"]["zip"]["url"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "ffmpeg release info has no zip download".to_string())
 }
 
 fn emit_err(app: &tauri::AppHandle, name: &str, msg: String) -> String {
@@ -194,19 +208,32 @@ fn install_from_tmp(name: &str, tmp: &Path, is_zip: bool) -> Result<PathBuf, Str
 /// Streams to a temp file, emits "tool-download-progress", then installs.
 #[tauri::command]
 pub async fn download_tool(name: String, app: tauri::AppHandle) -> Result<(), String> {
-    let url = download_url(&name)?;
+    let mut url = download_url(&name)?.to_string();
     let dir = bin_dir().ok_or("managed binaries dir not initialized")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("{name}.download"));
-    let is_zip = url.ends_with(".zip") || url.contains("/zip");
 
     let client = reqwest::Client::builder()
         .user_agent("vivid-app/1.0")
         .build()
         .map_err(|e| e.to_string())?;
 
+    if name == "ffmpeg" {
+        let info = client
+            .get(&url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| emit_err(&app, &name, format!("Network error: {e}")))?
+            .text()
+            .await
+            .map_err(|e| emit_err(&app, &name, format!("Network error: {e}")))?;
+        url = parse_ffmpeg_zip_url(&info).map_err(|e| emit_err(&app, &name, e))?;
+    }
+    let is_zip = url.ends_with(".zip") || url.contains("/zip");
+
     let mut resp = client
-        .get(url)
+        .get(&url)
         .send()
         .await
         .map_err(|e| emit_err(&app, &name, format!("Network error: {e}")))?;
@@ -328,6 +355,23 @@ mod tests {
     #[test]
     fn download_url_yt_dlp_is_arch_independent() {
         assert_eq!(super::download_url("yt-dlp").unwrap(), super::YTDLP_URL);
+    }
+
+    #[test]
+    fn parse_ffmpeg_zip_url_reads_release_json() {
+        let body = r#"{"name":"ffmpeg","version":"9.1","download":{
+            "7z":{"url":"https://evermeet.cx/ffmpeg/ffmpeg-9.1.7z"},
+            "zip":{"url":"https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip"}}}"#;
+        assert_eq!(
+            super::parse_ffmpeg_zip_url(body).unwrap(),
+            "https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip"
+        );
+    }
+
+    #[test]
+    fn parse_ffmpeg_zip_url_errors_without_zip_entry() {
+        assert!(super::parse_ffmpeg_zip_url(r#"{"download":{}}"#).is_err());
+        assert!(super::parse_ffmpeg_zip_url("not json").is_err());
     }
 
     #[test]
